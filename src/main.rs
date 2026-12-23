@@ -247,7 +247,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     if args.duration_secs < MIN_DURATION_SECS {
         anyhow::bail!("Duration must be at least {MIN_DURATION_SECS} seconds");
     }
-    if args.tflops_tolerance < 0.0 || args.tflops_tolerance > 100.0 {
+    if !(0.0..=100.0).contains(&args.tflops_tolerance) {
         anyhow::bail!("TFLOPS tolerance must be between 0 and 100");
     }
 
@@ -311,17 +311,17 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     let (tx, rx) = unbounded_channel::<(usize, usize)>();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    tokio::spawn(shutdown_signal(stop.clone()));
+    // set only by SIGINT/SIGTERM, so that an interrupted run is never reported as a pass
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn(shutdown_signal(stop.clone(), cancelled.clone()));
 
     // report progress
     let stop_clone = stop.clone();
-    let gpus_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let gpus_healthy_clone = gpus_healthy.clone();
     let mut nvml_builder = Nvml::builder();
     if let Some(ref path) = config.nvml_lib_path {
         nvml_builder.lib_path(path.as_ref());
     }
-    let nvml = nvml_builder.init().expect("Unable to initialize NVML. Check if the NVIDIA driver is installed and the NVIDIA Management Library is available (libnvidia-ml.so). Use --nvml-lib-path to manually define a path.");
+    let nvml = nvml_builder.init().map_err(|e| anyhow::anyhow!("Unable to initialize NVML ({e}). Check if the NVIDIA driver is installed and the NVIDIA Management Library is available (libnvidia-ml.so). Use --nvml-lib-path to manually define a path."))?;
     let mut handles = Vec::new();
     let config_clone = config.clone();
     let gpu_ord2n = gpus
@@ -329,18 +329,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .enumerate()
         .map(|(i, gpu)| (gpu.ordinal(), i))
         .collect::<HashMap<_, _>>();
-    let t = tokio::spawn(async move {
-        report_progress(
-            config_clone,
-            gpu_ord2n,
-            nvml,
-            rx,
-            stop_clone,
-            gpus_healthy_clone,
-        )
-        .await;
+    let reporter = tokio::spawn(async move {
+        let result = report_progress(config_clone, gpu_ord2n, nvml, rx, stop_clone.clone()).await;
+        // without monitoring there is no point in burning the GPUs any longer
+        stop_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+        result
     });
-    handles.push(t);
 
     // compute the memory to use for each GPU, depending on the number of precisions we compute simultaneously
     let num_precisions = usize::from(use_fp32) + usize::from(use_bf16) + usize::from(use_fp8);
@@ -408,16 +402,34 @@ async fn run(args: Args) -> anyhow::Result<()> {
         }
         stop_cloned.store(true, std::sync::atomic::Ordering::Relaxed);
     });
-    handles.push(wait);
-    // for handle in handles {
-    //     handle.await.expect("Thread panicked");
-    // }
-    // join all handles simultaneously
-    let _ = futures::future::join_all(handles).await;
-    if gpus_healthy.load(std::sync::atomic::Ordering::Relaxed) {
+
+    // The run only passes if the reporter found all GPUs healthy, every burn task finished
+    // cleanly and the run was not interrupted.
+    let verdict = reporter.await;
+    // also stop the burn if the reporter panicked
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    wait.abort();
+    let mut errors = vec![];
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        errors.push("Interrupted before the requested duration".to_string());
+    }
+    match verdict {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => errors.push("Some GPUs are not healthy".to_string()),
+        Ok(Err(e)) => errors.push(format!("Monitoring failed: {e}")),
+        Err(e) => errors.push(format!("Monitoring task failed: {e}")),
+    }
+    for result in futures::future::join_all(handles).await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => errors.push(e.to_string()),
+            Err(e) => errors.push(format!("Burn task failed: {e}")),
+        }
+    }
+    if errors.is_empty() {
         Ok(())
     } else {
-        Err(anyhow::anyhow!("Some GPUs are not healthy"))
+        Err(anyhow::anyhow!(errors.join("; ")))
     }
 }
 
@@ -426,7 +438,7 @@ async fn run_with_precision<T: VariablePrecisionFloat + GpuCompute>(
     mem_to_use_mb: Arc<HashMap<usize, usize>>,
     tx: Sender<(usize, usize)>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-) -> Vec<JoinHandle<()>>
+) -> Vec<JoinHandle<anyhow::Result<()>>>
 where
     CudaBlasLT: Matmul<T>,
 {
@@ -452,11 +464,11 @@ where
         let b = b.clone();
         let mem = mem_to_use_mb[&gpu.ordinal()];
         let t = tokio::spawn(async move {
-            unsafe {
-                burn_gpu::<T>(gpu.ordinal(), mem, a, b, tx, stop)
-                    .await
-                    .unwrap_or_else(|e| panic!("Unable to burn GPU #{}: {e}", gpu.ordinal()));
-            }
+            let result = unsafe { burn_gpu::<T>(gpu.ordinal(), mem, a, b, tx, stop.clone()).await };
+            result.map(|_| ()).map_err(|e| {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                anyhow::anyhow!("Unable to burn GPU #{}: {e}", gpu.ordinal())
+            })
         });
         handles.push(t);
     }
@@ -507,8 +519,7 @@ async fn report_progress(
     nvml: Nvml,
     mut rx: Receiver<(usize, usize)>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    gpus_healthy: Arc<std::sync::atomic::AtomicBool>,
-) {
+) -> anyhow::Result<bool> {
     // Use a fixed interval for reporting
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
 
@@ -535,8 +546,10 @@ async fn report_progress(
         if nops.iter().all(|&x| x == 0) {
             continue;
         }
-        let temps = poll_temperatures(&nvml, gpu_count).expect("Unable to poll temperatures");
-        let throttling = poll_throttling(&nvml, gpu_count).expect("Unable to poll throttling");
+        let temps = poll_temperatures(&nvml, gpu_count)
+            .map_err(|e| anyhow::anyhow!("Unable to poll temperatures: {e}"))?;
+        let throttling = poll_throttling(&nvml, gpu_count)
+            .map_err(|e| anyhow::anyhow!("Unable to poll throttling: {e}"))?;
         for i in 0..gpu_count {
             let flops = nops[i] * SIZE * SIZE * SIZE * 2;
 
@@ -597,8 +610,8 @@ async fn report_progress(
     );
     let healthy = reasons.is_empty();
     log(LogProblems { problems: reasons });
-    gpus_healthy.store(healthy, std::sync::atomic::Ordering::Relaxed);
     log_raw("Freeing GPUs...");
+    Ok(healthy)
 }
 
 fn are_gpus_healthy(
@@ -898,7 +911,10 @@ fn detect_gpus(filter: &Option<Vec<usize>>) -> anyhow::Result<Vec<Arc<CudaContex
     Ok(items?)
 }
 
-async fn shutdown_signal(stop: Arc<std::sync::atomic::AtomicBool>) {
+async fn shutdown_signal(
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) {
     let ctrl_c = async {
         signal::ctrl_c()
             .await
@@ -917,5 +933,6 @@ async fn shutdown_signal(stop: Arc<std::sync::atomic::AtomicBool>) {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
 }
