@@ -7,7 +7,7 @@ use cudarc::cublaslt::{result, CudaBlasLT, Matmul, MatmulConfig, MatmulShared};
 use cudarc::driver::result::mem_get_info;
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
-    sys, CudaContext, CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, ValidAsZeroBits,
+    sys, CudaContext, CudaEvent, CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, ValidAsZeroBits,
 };
 use float8::F8E4M3;
 use nvml_wrapper::bitmasks::device::ThrottleReasons;
@@ -35,6 +35,18 @@ mod logging;
 const SIZE: usize = 8192; // Ensure SIZE % 16 == 0 for Tensor Core optimization
 const MEM_TO_USE_PCT: usize = 90; // Use 90% of GPU memory
 const MIN_DURATION_SECS: u64 = 10;
+const WARMUP_TICKS: usize = 5; // Ticks skipped once all GPUs are running, to avoid caches effects
+const MAX_START_TICKS: usize = 60; // Ticks to wait for all GPUs to start before measuring anyway
+const SYNC_BATCH: usize = 16; // Matmuls per completion event
+const FLOPS_PER_OP: usize = 2 * SIZE * SIZE * SIZE;
+
+/// FLOPS per second for `nops` matmuls completed in `elapsed_secs`.
+fn flops_per_second(nops: usize, elapsed_secs: f64) -> usize {
+    if elapsed_secs <= 0.0 {
+        return 0;
+    }
+    (nops as f64 * FLOPS_PER_OP as f64 / elapsed_secs) as usize
+}
 
 type AllocBufferTuple<T> = (
     CudaSlice<T>,
@@ -511,6 +523,8 @@ async fn report_progress(
 ) {
     // Use a fixed interval for reporting
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    // If a tick is late, delay the next one instead of firing the missed ticks back to back
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let gpu_count = gpu_ordinal_to_n.len();
     let mut burn_results = (0..gpu_count)
@@ -523,22 +537,43 @@ async fn report_progress(
         })
         .collect::<Vec<_>>();
 
-    let mut tick = 0;
+    // GPUs load their buffers one after the other, so they start burning several seconds apart.
+    // Measure once all of them have reported work, plus a warmup. From then on every tick counts
+    // for every GPU, including zeros: a stall must show up.
+    let mut started = vec![false; gpu_count];
+    let mut start_ticks = 0;
+    let mut warmup_ticks = 0;
+    let mut last_tick = std::time::Instant::now();
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         interval.tick().await;
+        // The burn stopped part-way through this tick, so its sample would read low
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let elapsed = last_tick.elapsed().as_secs_f64();
+        last_tick = std::time::Instant::now();
         let mut nops = vec![0usize; gpu_count];
         // Drain the channel to get the latest updates
         while let Ok((gpu_idx, val)) = rx.try_recv() {
             nops[gpu_ordinal_to_n[&gpu_idx]] += val; // Accumulate operations
         }
-        // If no operations were received, continue to the next tick (means no work done yet, still loading data)
-        if nops.iter().all(|&x| x == 0) {
+        for (started, &n) in started.iter_mut().zip(nops.iter()) {
+            *started |= n > 0;
+        }
+        // If no GPU has done any work yet, continue to the next tick (still loading data)
+        if started.iter().all(|&s| !s) {
             continue;
         }
         let temps = poll_temperatures(&nvml, gpu_count).expect("Unable to poll temperatures");
         let throttling = poll_throttling(&nvml, gpu_count).expect("Unable to poll throttling");
+        let measuring = warmup_ticks >= WARMUP_TICKS;
+        if started.iter().all(|&s| s) || start_ticks >= MAX_START_TICKS {
+            warmup_ticks += 1;
+        } else {
+            start_ticks += 1;
+        }
         for i in 0..gpu_count {
-            let flops = nops[i] * SIZE * SIZE * SIZE * 2;
+            let flops = flops_per_second(nops[i], elapsed);
 
             match throttling[i] {
                 ThrottleReasons::SW_THERMAL_SLOWDOWN => {
@@ -553,8 +588,7 @@ async fn report_progress(
                 _ => {}
             }
 
-            if tick > 4 {
-                // Skip the first 5 ticks to avoid caches effects
+            if measuring {
                 burn_results[i].update_flops(flops);
                 burn_results[i].temp_max = burn_results[i].temp_max.max(temps[i]);
                 burn_results[i].temp_min = burn_results[i].temp_min.min(temps[i]);
@@ -568,7 +602,7 @@ async fn report_progress(
                 .enumerate()
                 .map(|(gpu_n, r)| GpuProgress {
                     gpu_idx: r.gpu_idx,
-                    flops: nops[gpu_n] * SIZE * SIZE * SIZE * 2,
+                    flops: flops_per_second(nops[gpu_n], elapsed),
                     nops: nops[gpu_n],
                     temp_celsius: temps[gpu_n],
                     throttle_reason: throttle_reason_for_log(throttling[gpu_n]),
@@ -576,7 +610,6 @@ async fn report_progress(
                 .collect(),
         };
         log(log_progress);
-        tick += 1;
     }
 
     let log_results = LogResults {
@@ -713,13 +746,29 @@ where
     let iters = (mem_to_use_mb * 1024 * 1024 - 2 * SIZE * SIZE * get_memory_size::<T::Out>())
         / (SIZE * SIZE * get_memory_size::<T::Out>());
     let (a_gpu, b_gpu, mut out_slices_gpu) = alloc_buffers::<T>(gpu.clone(), a, b, iters)?;
-    let handle = CudaBlasLT::new(gpu.new_stream()?)?;
+    let stream = gpu.new_stream()?;
+    let handle = CudaBlasLT::new(stream.clone())?;
     let mut i = 0;
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+    // Matmuls are queued asynchronously, so count them when the GPU has finished them, not when
+    // they are queued. Waiting on the batch before the newest one keeps a full batch queued, so
+    // the GPU never runs dry.
+    let mut previous: Option<CudaEvent> = None;
+    let mut queued = 0;
+    'burn: loop {
         for out in out_slices_gpu.iter_mut() {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break 'burn;
+            }
             T::compute(&handle, &a_gpu, &b_gpu, out)?;
-            i += 1;
-            _ = tx.send((gpu_idx, 1));
+            queued += 1;
+            if queued == SYNC_BATCH {
+                queued = 0;
+                if let Some(event) = previous.replace(stream.record_event(None)?) {
+                    event.synchronize()?;
+                    i += SYNC_BATCH;
+                    _ = tx.send((gpu_idx, SYNC_BATCH));
+                }
+            }
         }
     }
     drop(tx);
