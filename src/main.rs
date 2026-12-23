@@ -95,7 +95,7 @@ struct BurnResult {
     flops_max: usize,
     flops_min: usize,
     #[serde(skip)]
-    flops_sum: usize,
+    flops_sum: u128,
     #[serde(skip)]
     flops_mean: f64,
     #[serde(skip)]
@@ -122,10 +122,13 @@ impl BurnResult {
     }
 
     fn flops_avg(&self) -> f64 {
+        // Use the running (Welford) mean rather than flops_sum / n_iters. A usize sum of
+        // per-second FLOPS overflows 2^64 after ~3.3 h on a GPU doing ~1.5 PFLOPS (B300),
+        // which silently wraps in release builds and corrupts the average.
         if self.n_iters == 0 {
             0.0
         } else {
-            self.flops_sum as f64 / self.n_iters as f64
+            self.flops_mean
         }
     }
 
@@ -149,7 +152,7 @@ impl BurnResult {
     fn update_flops(&mut self, flops: usize) {
         self.flops_max = self.flops_max.max(flops);
         self.flops_min = self.flops_min.min(flops);
-        self.flops_sum += flops;
+        self.flops_sum += flops as u128;
         self.n_iters += 1;
 
         let flops_f64 = flops as f64;
