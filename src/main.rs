@@ -26,7 +26,7 @@ use tokio::sync::mpsc::{
 use tokio::task::JoinHandle;
 
 use crate::logging::{
-    init_output_mode, log, log_error, log_raw, throttle_reason_for_log, AggregatedResults,
+    init_output_mode, log, log_error, log_raw, throttle_reasons_for_log, AggregatedResults,
     GpuProgress, LogProblems, LogProgress, LogResults,
 };
 
@@ -157,6 +157,22 @@ impl BurnResult {
         self.flops_mean += delta / self.n_iters as f64;
         let delta2 = flops_f64 - self.flops_mean;
         self.flops_m2 += delta * delta2;
+    }
+
+    /// NVML returns a bitmask, and SW_POWER_CAP is usually set as well under full load, so each
+    /// reason has to be tested separately.
+    fn record_throttling(&mut self, reasons: ThrottleReasons) {
+        if reasons.contains(ThrottleReasons::SW_THERMAL_SLOWDOWN) {
+            self.throttling_thermal_sw += 1;
+        }
+        if reasons.contains(ThrottleReasons::HW_THERMAL_SLOWDOWN) {
+            self.throttling_thermal_hw += 1;
+        }
+        if reasons
+            .intersects(ThrottleReasons::HW_SLOWDOWN | ThrottleReasons::HW_POWER_BRAKE_SLOWDOWN)
+        {
+            self.throttling_hw += 1;
+        }
     }
 
     fn is_throttled(&self) -> bool {
@@ -540,18 +556,7 @@ async fn report_progress(
         for i in 0..gpu_count {
             let flops = nops[i] * SIZE * SIZE * SIZE * 2;
 
-            match throttling[i] {
-                ThrottleReasons::SW_THERMAL_SLOWDOWN => {
-                    burn_results[i].throttling_thermal_sw += 1;
-                }
-                ThrottleReasons::HW_THERMAL_SLOWDOWN => {
-                    burn_results[i].throttling_thermal_hw += 1;
-                }
-                ThrottleReasons::HW_SLOWDOWN => {
-                    burn_results[i].throttling_hw += 1;
-                }
-                _ => {}
-            }
+            burn_results[i].record_throttling(throttling[i]);
 
             if tick > 4 {
                 // Skip the first 5 ticks to avoid caches effects
@@ -566,12 +571,16 @@ async fn report_progress(
             gpus: burn_results
                 .iter()
                 .enumerate()
-                .map(|(gpu_n, r)| GpuProgress {
-                    gpu_idx: r.gpu_idx,
-                    flops: nops[gpu_n] * SIZE * SIZE * SIZE * 2,
-                    nops: nops[gpu_n],
-                    temp_celsius: temps[gpu_n],
-                    throttle_reason: throttle_reason_for_log(throttling[gpu_n]),
+                .map(|(gpu_n, r)| {
+                    let throttle_reasons = throttle_reasons_for_log(throttling[gpu_n]);
+                    GpuProgress {
+                        gpu_idx: r.gpu_idx,
+                        flops: nops[gpu_n] * SIZE * SIZE * SIZE * 2,
+                        nops: nops[gpu_n],
+                        temp_celsius: temps[gpu_n],
+                        throttle_reason: throttle_reasons.first().copied(),
+                        throttle_reasons,
+                    }
                 })
                 .collect(),
         };
@@ -615,6 +624,15 @@ fn are_gpus_healthy(
             max.max(avg * (100. - tflops_tolerance) / 100.)
         });
     for r in burn_results.iter() {
+        // if we report 0 FLOPS, it means the GPU did not do any work due to an inconsistent state
+        // see https://github.com/huggingface/gpu-fryer/issues/10
+        // checked first, so that tolerated software throttling cannot skip it
+        if r.flops_sum == 0 {
+            reasons.push(GpuProblem {
+                gpu_idx: r.gpu_idx,
+                reason: BadResultReasons::ZeroFlops,
+            });
+        }
         let mut low_flops = false;
         if r.flops_avg() < acceptable_flops {
             reasons.push(GpuProblem {
@@ -634,14 +652,6 @@ fn are_gpus_healthy(
             reasons.push(GpuProblem {
                 gpu_idx: r.gpu_idx,
                 reason: BadResultReasons::Throttling,
-            });
-        }
-        // if we report 0 FLOPS, it means the GPU did not do any work due to an inconsistent state
-        // see https://github.com/huggingface/gpu-fryer/issues/10
-        if r.flops_sum == 0 {
-            reasons.push(GpuProblem {
-                gpu_idx: r.gpu_idx,
-                reason: BadResultReasons::ZeroFlops,
             });
         }
     }
