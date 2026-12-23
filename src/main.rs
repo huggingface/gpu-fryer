@@ -322,6 +322,21 @@ async fn run(args: Args) -> anyhow::Result<()> {
         nvml_builder.lib_path(path.as_ref());
     }
     let nvml = nvml_builder.init().expect("Unable to initialize NVML. Check if the NVIDIA driver is installed and the NVIDIA Management Library is available (libnvidia-ml.so). Use --nvml-lib-path to manually define a path.");
+    // NVML and CUDA can number GPUs differently (--gpus, CUDA_VISIBLE_DEVICES, CUDA_DEVICE_ORDER),
+    // so match them by UUID. Same order as `gpus`.
+    let nvml_indices = gpus
+        .iter()
+        .map(|gpu| {
+            let uuid = format!("GPU-{}", uuid_to_string(gpu.uuid()?));
+            let device = nvml.device_by_uuid(uuid.as_str()).map_err(|e| {
+                anyhow::anyhow!(
+                    "NVML has no device for GPU #{} ({uuid}): {e}",
+                    gpu.ordinal()
+                )
+            })?;
+            Ok(device.index()?)
+        })
+        .collect::<anyhow::Result<Vec<u32>>>()?;
     let mut handles = Vec::new();
     let config_clone = config.clone();
     let gpu_ord2n = gpus
@@ -334,6 +349,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             config_clone,
             gpu_ord2n,
             nvml,
+            nvml_indices,
             rx,
             stop_clone,
             gpus_healthy_clone,
@@ -463,19 +479,19 @@ where
     handles
 }
 
-fn poll_temperatures(nvml: &Nvml, gpu_count: usize) -> anyhow::Result<Vec<usize>> {
-    let mut temps = vec![0usize; gpu_count];
-    for (i, temp) in temps.iter_mut().enumerate().take(gpu_count) {
-        let gpu = nvml.device_by_index(i as u32)?;
-        *temp = gpu.temperature(Gpu)? as usize;
+fn poll_temperatures(nvml: &Nvml, nvml_indices: &[u32]) -> anyhow::Result<Vec<usize>> {
+    let mut temps = vec![];
+    for &i in nvml_indices {
+        let gpu = nvml.device_by_index(i)?;
+        temps.push(gpu.temperature(Gpu)? as usize);
     }
     Ok(temps)
 }
 
-fn poll_throttling(nvml: &Nvml, gpu_count: usize) -> anyhow::Result<Vec<ThrottleReasons>> {
+fn poll_throttling(nvml: &Nvml, nvml_indices: &[u32]) -> anyhow::Result<Vec<ThrottleReasons>> {
     let mut throttling = vec![];
-    for i in 0..gpu_count {
-        let gpu = nvml.device_by_index(i as u32)?;
+    for &i in nvml_indices {
+        let gpu = nvml.device_by_index(i)?;
         throttling.push(gpu.current_throttle_reasons()?);
     }
     Ok(throttling)
@@ -505,6 +521,7 @@ async fn report_progress(
     config: Config,
     gpu_ordinal_to_n: HashMap<usize, usize>,
     nvml: Nvml,
+    nvml_indices: Vec<u32>,
     mut rx: Receiver<(usize, usize)>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     gpus_healthy: Arc<std::sync::atomic::AtomicBool>,
@@ -535,8 +552,8 @@ async fn report_progress(
         if nops.iter().all(|&x| x == 0) {
             continue;
         }
-        let temps = poll_temperatures(&nvml, gpu_count).expect("Unable to poll temperatures");
-        let throttling = poll_throttling(&nvml, gpu_count).expect("Unable to poll throttling");
+        let temps = poll_temperatures(&nvml, &nvml_indices).expect("Unable to poll temperatures");
+        let throttling = poll_throttling(&nvml, &nvml_indices).expect("Unable to poll throttling");
         for i in 0..gpu_count {
             let flops = nops[i] * SIZE * SIZE * SIZE * 2;
 
@@ -884,11 +901,13 @@ fn detect_gpus(filter: &Option<Vec<usize>>) -> anyhow::Result<Vec<Arc<CudaContex
     let num_gpus = CudaContext::device_count()? as usize;
 
     let gpu_indices: Vec<usize> = if let Some(ref keep_gpus) = filter {
+        let mut seen = std::collections::HashSet::new();
         for &idx in keep_gpus {
             anyhow::ensure!(
                 idx < num_gpus,
                 "GPU index {idx} exceeds device count {num_gpus}",
             );
+            anyhow::ensure!(seen.insert(idx), "GPU index {idx} is listed more than once",);
         }
         keep_gpus.clone()
     } else {
