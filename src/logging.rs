@@ -150,18 +150,37 @@ pub struct GpuProgress {
     pub nops: usize,
     pub flops: usize,
     pub temp_celsius: usize,
+    /// First matching reason, kept for JSON compatibility. See `throttle_reasons` for all of them.
     pub throttle_reason: Option<&'static str>,
+    pub throttle_reasons: Vec<&'static str>,
 }
 
-pub fn throttle_reason_for_log(reason: ThrottleReasons) -> Option<&'static str> {
-    if reason == ThrottleReasons::SW_THERMAL_SLOWDOWN {
-        Some("SW_THERMAL_SLOWDOWN")
-    } else if reason == ThrottleReasons::HW_THERMAL_SLOWDOWN {
-        Some("HW_THERMAL_SLOWDOWN")
-    } else if reason == ThrottleReasons::HW_SLOWDOWN {
-        Some("HW_SLOWDOWN")
-    } else {
-        None
+/// Names of the throttle reasons that gpu-fryer treats as throttling. NVML returns a bitmask,
+/// so several reasons can be active at once; all of them are reported.
+pub fn throttle_reasons_for_log(reasons: ThrottleReasons) -> Vec<&'static str> {
+    let mut names = vec![];
+    if reasons.contains(ThrottleReasons::SW_THERMAL_SLOWDOWN) {
+        names.push("SW_THERMAL_SLOWDOWN");
+    }
+    if reasons.contains(ThrottleReasons::HW_THERMAL_SLOWDOWN) {
+        names.push("HW_THERMAL_SLOWDOWN");
+    }
+    if reasons.contains(ThrottleReasons::HW_SLOWDOWN) {
+        names.push("HW_SLOWDOWN");
+    }
+    if reasons.contains(ThrottleReasons::HW_POWER_BRAKE_SLOWDOWN) {
+        names.push("HW_POWER_BRAKE_SLOWDOWN");
+    }
+    names
+}
+
+fn throttle_reason_short(name: &str) -> &'static str {
+    match name {
+        "SW_THERMAL_SLOWDOWN" => "Thermal SW",
+        "HW_THERMAL_SLOWDOWN" => "Thermal HW",
+        "HW_SLOWDOWN" => "HW slowdown",
+        "HW_POWER_BRAKE_SLOWDOWN" => "HW power brake",
+        _ => "Unknown",
     }
 }
 
@@ -192,19 +211,15 @@ impl Display for LogProgress {
         // Report throttling
         write!(f, "Throttling: ")?;
         for i in 0..self.gpus.len() {
-            match self.gpus[i].throttle_reason {
-                Some("SW_THERMAL_SLOWDOWN") => {
-                    write!(f, "Thermal SW")?;
-                }
-                Some("HW_THERMAL_SLOWDOWN") => {
-                    write!(f, "Thermal HW")?;
-                }
-                Some("HW_SLOWDOWN") => {
-                    write!(f, "HW slowdown")?;
-                }
-                _ => {
-                    write!(f, "None")?;
-                }
+            if self.gpus[i].throttle_reasons.is_empty() {
+                write!(f, "None")?;
+            } else {
+                let names: Vec<&str> = self.gpus[i]
+                    .throttle_reasons
+                    .iter()
+                    .map(|n| throttle_reason_short(n))
+                    .collect();
+                write!(f, "{}", names.join("+"))?;
             }
             if i < self.gpus.len() - 1 {
                 write!(f, " - ")?;
