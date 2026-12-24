@@ -94,7 +94,7 @@ There is currently no absolute performance metric. For reference:
 ## Installation
 
 ```bash
-$ cargo install --git https://github.com/huggingface/gpu-fryer --tag v1.3.0
+$ cargo install gpu-fryer
 ```
 
 The build links to the CUDA libraries, so install the CUDA toolkit first (see [Requirements](#requirements)).

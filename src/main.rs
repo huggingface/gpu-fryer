@@ -445,10 +445,7 @@ async fn run_with_precision<T: VariablePrecisionFloat + GpuCompute>(
     mem_to_use_mb: Arc<HashMap<usize, usize>>,
     tx: Sender<(usize, usize)>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-) -> Vec<JoinHandle<()>>
-where
-    CudaBlasLT: Matmul<T>,
-{
+) -> Vec<JoinHandle<()>> {
     // create 2 matrix with random values
     log_raw("Creating random matrices");
     // use SmallRng to create random values, we don't need cryptographic security but we need speed
@@ -718,7 +715,6 @@ async unsafe fn burn_gpu<T>(
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<usize>
 where
-    CudaBlasLT: Matmul<T>,
     T: GpuCompute + VariablePrecisionFloat,
 {
     let gpu = CudaContext::new(gpu_idx)?;
@@ -759,8 +755,8 @@ where
     T: GpuCompute + VariablePrecisionFloat,
 {
     let stream = gpu.default_stream();
-    let a_gpu = stream.memcpy_stod(&a)?;
-    let b_gpu = stream.memcpy_stod(&b)?;
+    let a_gpu = stream.clone_htod(&a)?;
+    let b_gpu = stream.clone_htod(&b)?;
     let mut out_slices = vec![];
     for _ in 0..num_out_slices {
         let out = stream.alloc_zeros::<T::Out>(SIZE * SIZE)?;

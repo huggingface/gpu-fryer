@@ -20,8 +20,12 @@ For versions before 1.3.0, see the [GitHub releases](https://github.com/huggingf
 - Detect throttle reasons that occur together, and count the hardware power brake as hardware throttling ([#37](https://github.com/huggingface/gpu-fryer/pull/37)) by [@daniel-tolan-qmls](https://github.com/daniel-tolan-qmls)
 - Report GPUs with 0 FLOPS when `--tolerate-software-throttling` is set and the GPUs are throttled ([#37](https://github.com/huggingface/gpu-fryer/pull/37)) by [@daniel-tolan-qmls](https://github.com/daniel-tolan-qmls)
 
+### Dependencies
+
+- Use the `cudarc` 0.19 and `float8` 0.7 crates from crates.io, so that `cargo install gpu-fryer` installs the current version
+
 ### CI
 
-- Pin GitHub Actions to commit SHAs ([#23](https://github.com/huggingface/gpu-fryer/pull/23) by [@paulinebm](https://github.com/paulinebm), [#32](https://github.com/huggingface/gpu-fryer/pull/32))
+- Pin GitHub Actions to commit SHAs ([#23](https://github.com/huggingface/gpu-fryer/pull/23), [#32](https://github.com/huggingface/gpu-fryer/pull/32))
 - Add weekly Dependabot updates for GitHub Actions ([#27](https://github.com/huggingface/gpu-fryer/pull/27))
 - Set `GITHUB_TOKEN` permissions for each job ([#33](https://github.com/huggingface/gpu-fryer/pull/33))
