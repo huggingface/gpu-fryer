@@ -13,9 +13,23 @@ We use it at [Hugging Face](https://huggingface.co) 🤗 to monitor our HPC clus
 Use Docker:
 
 ```bash
-# You need a system with NVIDIA GPUs and driver ≥ 575.57.08
-docker run --gpus all ghcr.io/huggingface/gpu-fryer:1.1.0 60
+docker run --gpus all ghcr.io/huggingface/gpu-fryer:1.3.0 60
 ```
+
+See [Requirements](#requirements) for the supported drivers and GPUs.
+
+## Requirements
+
+The Docker image contains CUDA 13.5. The host needs the NVIDIA driver and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+
+| GPU                 | NVIDIA driver                                                 | CUDA (if you do not use Docker) |
+|---------------------|---------------------------------------------------------------|---------------------------------|
+| Vera Rubin          | R620 or later (tested with 620.70.10)                         | 13.5                            |
+| Turing to Blackwell | R620 or later, or data center branch R580, R595, R610 or R615 | 12.9 or later                   |
+| Volta (V100)        | Use the `1.1.0` image (CUDA 12.9)                             | 12.9                            |
+
+CUDA 13 does not support Maxwell, Pascal and Volta GPUs.
 
 ## Usage
 
@@ -35,8 +49,10 @@ Arguments:
   [DURATION_SECS]  Duration in seconds to burn the GPUs [default: 60]
 
 Options:
+      --json
+          Output JSON to stdout instead of human-readable text
       --nvml-lib-path <NVML_LIB_PATH>
-          Path to NVIDIA Management Library (libnvidia-ml.so) [default: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1]
+          Path to NVIDIA Management Library (libnvidia-ml.so)
       --tolerate-software-throttling
           Tolerate software throttling if the TFLOPS are in the acceptable range
       --tflops-tolerance <TFLOPS_TOLERANCE>
@@ -47,6 +63,8 @@ Options:
           Use BF16 precision. GPU must support BF16 type. If unset, will use BF16 only if all GPUs support it
       --use-fp8
           Use FP8 precision. GPU must support FP8 type
+      --gpus <GPUS>
+          GPU list, comma-separated. Starts with 0 and follows current CUDA numbering. All GPUs are used if not passed
   -h, --help
           Print help
   -V, --version
@@ -54,7 +72,7 @@ Options:
 ```
 
 GPU fryer relies on NVIDIA's CUDA toolkit to run the stress test, so make sure
-that your PATH includes the CUDA libs.
+that the dynamic linker can find the CUDA libs (for example with `LD_LIBRARY_PATH`).
 NVML is used to monitor the GPU's temperature and throttling, in case of non default
 installations, you can use the `--nvml-lib-path` flag to specify the path to `libnvidia-ml.so`.
 
@@ -76,13 +94,15 @@ There is currently no absolute performance metric. For reference:
 ## Installation
 
 ```bash
-$ cargo install gpu-fryer
+$ cargo install --git https://github.com/huggingface/gpu-fryer --tag v1.3.0
 ```
+
+The build links to the CUDA libraries, so install the CUDA toolkit first (see [Requirements](#requirements)).
 
 ## How it works
 
 GPU fryer creates two 8192x8192 matrix and performs a matrix multiplication using CUBLAS.
-Test allocates 95% of the GPU memory to write results in a ring buffer fashion.
+Test allocates 90% of the GPU memory to write results in a ring buffer fashion.
 
 If GPU is BF16 capable, it will use BF16 precision instead of FP32 to stress the Tensor Cores.
 You can also use FP8 precision if the GPU supports it, you will get higher TFLOPS but likely less GPU power draw (not
